@@ -837,18 +837,34 @@ function Invoke-MigrateDirectory {
     $leaf = Split-Path $SourcePath -Leaf
     $backupName = $leaf + $script:BackupSuffixPattern + (Get-Date -Format 'yyyyMMdd_HHmmss')
     $backupPath = Join-Path (Split-Path $SourcePath -Parent) $backupName
-    try {
-        Rename-Item -LiteralPath $SourcePath -NewName $backupName -ErrorAction Stop
-    } catch {
-        $result.Message = '原目录被占用，无法改名备份。请关闭相关程序后重试（选合并）；D 盘复制件已保留'
+    # 改名需重试：安全软件/索引器可能短暂占用目录内文件，导致改名报"拒绝访问"
+    $renamed = $false
+    $renameErr = ''
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            Rename-Item -LiteralPath $SourcePath -NewName $backupName -ErrorAction Stop
+            $renamed = $true
+            break
+        } catch {
+            $renameErr = $_.Exception.Message
+            if ($try -lt 5) { Start-Sleep -Milliseconds 1500 }
+        }
+    }
+    if (-not $renamed) {
+        $result.Message = ('原目录被占用，无法改名备份（' + $renameErr + '）。请关闭相关程序后重试（选合并）；D 盘复制件已保留')
         return $result
     }
     $result.BackupPath = $backupPath
 
     if (-not (New-Junction -LinkPath $SourcePath -TargetPath $TargetPath)) {
-        try { Rename-Item -LiteralPath $backupPath -NewName $leaf -ErrorAction SilentlyContinue } catch { }
-        $result.BackupPath = ''
-        $result.Message = '创建目录联接失败，已回滚原目录'
+        $backOk = $false
+        try { Rename-Item -LiteralPath $backupPath -NewName $leaf -ErrorAction Stop; $backOk = $true } catch { }
+        if ($backOk) {
+            $result.BackupPath = ''
+            $result.Message = '创建目录联接失败，已回滚原目录'
+        } else {
+            $result.Message = ('创建目录联接失败且回滚改名未成功；原数据保留在备份目录：' + $backupPath)
+        }
         return $result
     }
 
@@ -864,9 +880,14 @@ function Invoke-MigrateDirectory {
 
     if (-not $probeOk) {
         Remove-Junction $SourcePath | Out-Null
-        try { Rename-Item -LiteralPath $backupPath -NewName $leaf -ErrorAction SilentlyContinue } catch { }
-        $result.BackupPath = ''
-        $result.Message = '联接读写自检失败，已回滚原目录'
+        $backOk = $false
+        try { Rename-Item -LiteralPath $backupPath -NewName $leaf -ErrorAction Stop; $backOk = $true } catch { }
+        if ($backOk) {
+            $result.BackupPath = ''
+            $result.Message = '联接读写自检失败，已回滚原目录'
+        } else {
+            $result.Message = ('联接读写自检失败且回滚改名未成功；原数据保留在备份目录：' + $backupPath)
+        }
         return $result
     }
     Success '联接工作正常（系统继续使用 C 盘路径，数据实际存储在 D 盘）'
@@ -969,14 +990,30 @@ function Invoke-RestoreDirectory {
         $result.Message = '删除联接失败（可能被占用）；联接与数据盘数据均未改动'
         return $result
     }
-    try {
-        Rename-Item -LiteralPath $staging -NewName $leaf -ErrorAction Stop
-    } catch {
-        if ($targetPath -ne '') {
-            try { New-Junction -LinkPath $LinkPath -TargetPath $targetPath | Out-Null } catch { }
+    # 改名需重试：杀毒/终端安全软件/索引器常短暂扫描锁定刚复制的文件，改名报"拒绝访问"，稍候即恢复
+    $renamed = $false
+    $renameErr = ''
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            Rename-Item -LiteralPath $staging -NewName $leaf -ErrorAction Stop
+            $renamed = $true
+            break
+        } catch {
+            $renameErr = $_.Exception.Message
+            if ($try -lt 5) { Start-Sleep -Milliseconds 1500 }
         }
-        Remove-DirectoryPurge $staging | Out-Null
-        $result.Message = '原路径改名失败，已回滚联接原状（数据盘数据完好，暂存区已清理）'
+    }
+    if (-not $renamed) {
+        $rolledBack = $false
+        if ($targetPath -ne '') {
+            try { $rolledBack = New-Junction -LinkPath $LinkPath -TargetPath $targetPath } catch { }
+        }
+        if ($rolledBack) {
+            Remove-DirectoryPurge $staging | Out-Null
+            $result.Message = ('原路径改名失败（' + $renameErr + '），已回滚联接原状；数据盘数据完好，暂存区已清理')
+        } else {
+            $result.Message = ('原路径改名失败（' + $renameErr + '），且联接回滚未成功；数据完好，位于暂存区 ' + $staging + ' 与数据盘 ' + $targetPath)
+        }
         return $result
     }
 
