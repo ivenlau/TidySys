@@ -367,6 +367,30 @@ function Test-ReparsePoint {
     } catch { return $false }
 }
 
+function Get-JunctionTarget {
+    # 解析目录联接的目标路径（PS 5.1 的 .Target 返回 String[]，需取首元素）；失败返回 ''
+    param([string]$LinkPath)
+    try {
+        $item = Get-Item -LiteralPath $LinkPath -Force -ErrorAction Stop
+        $t = $item.Target
+        if ($null -ne $t) {
+            $s = ''
+            if ($t -is [System.Array]) { if ($t.Length -gt 0) { $s = [string]$t[0] } }
+            else { $s = [string]$t }
+            if (-not [string]::IsNullOrWhiteSpace($s)) { return $s.Trim() }
+        }
+    } catch { }
+    try {
+        $leaf = Split-Path $LinkPath -Leaf
+        $parent = Split-Path $LinkPath -Parent
+        $out = (cmd /c dir /al "$parent" 2>$null | Out-String)
+        $pattern = '<JUNCTION>\s+' + [regex]::Escape($leaf) + '\s+\[(.+?)\]\s*$'
+        $m = [regex]::Match($out, $pattern, [System.Text.RegularExpressions.RegexOptions]::Multiline)
+        if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    } catch { }
+    return ''
+}
+
 function Get-DirectorySizeInfo {
     param([string]$Path)
     $count = 0
@@ -872,6 +896,131 @@ function Invoke-MigrateDirectory {
     return $result
 }
 
+function Invoke-RestoreDirectory {
+    # 恢复已迁移目录：把目录联接替换回真实目录（数据从数据盘复制回 C 盘）。
+    # 与迁移对称的安全链：复制回暂存区 → 校验 → rmdir 删联接（绝不递归）→ 暂存区改名回原路径 → 自检，
+    # 任一步失败自动回滚；全程不需要用户手动碰联接，杜绝误删数据盘数据。
+    param(
+        [Parameter(Mandatory = $true)][string]$LinkPath,
+        [switch]$AutoDeleteTarget,
+        [switch]$Quiet
+    )
+
+    $result = New-Object PSObject -Property @{
+        Success = $false; Source = $LinkPath; Target = ''
+        RestoredBytes = 0.0; FreedBytes = 0.0; Message = ''
+    }
+
+    # ---- 0. 前置检查 ----
+    if (-not (Test-Path -LiteralPath $LinkPath)) { $result.Message = '路径不存在'; return $result }
+    if (-not (Test-ReparsePoint $LinkPath)) { $result.Message = '路径不是目录联接（可能已恢复）'; return $result }
+    $targetPath = Get-JunctionTarget $LinkPath
+    if ($targetPath -ne '' -and -not (Test-Path -LiteralPath $targetPath)) {
+        $result.Message = ('联接目标不存在：' + $targetPath); return $result
+    }
+    $result.Target = $targetPath
+
+    # 通过联接测量真实数据量（.Target 解析失败也能恢复——复制走联接本身）
+    $info = Get-DirectorySizeInfo $LinkPath
+    $cDrive = Get-PSDrive -Name 'C' -ErrorAction SilentlyContinue
+    if ($cDrive -and (($info.Bytes + 200MB) -gt $cDrive.Free)) {
+        $result.Message = ('C 盘剩余空间不足：需 ' + (Format-Size $info.Bytes) + '，剩余 ' + (Format-Size $cDrive.Free))
+        return $result
+    }
+
+    $leaf = Split-Path $LinkPath -Leaf
+    $parent = Split-Path $LinkPath -Parent
+    $staging = Join-Path $parent ($leaf + '__TidySys_restore_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+
+    # ---- 1. 通过联接把数据复制回 C 盘暂存区（联接本身不受影响） ----
+    Write-Step -current 1 -total 4 -message ('复制数据回 C 盘 → ' + $staging)
+    $rc = Invoke-Robocopy -Source $LinkPath -Destination $staging -TotalBytes $info.Bytes -Label ('恢复 ' + $leaf)
+    if ($rc -ge 8) {
+        $result.Message = ('robocopy 复制失败（退出码 ' + $rc + '）；联接与数据盘数据均未改动。日志：' + (Join-Path $env:TEMP 'TidySys_robocopy_last.log'))
+        return $result
+    }
+    Success '数据复制完成'
+
+    # ---- 2. 校验暂存区 ----
+    Write-Step -current 2 -total 4 -message '校验数据完整性'
+    $stInfo = Get-DirectorySizeInfo $staging
+    if (($stInfo.Files -lt $info.Files) -or ($stInfo.Bytes -lt $info.Bytes)) {
+        $detail = ('源 ' + $info.Files + ' 个文件/' + (Format-Size $info.Bytes) + '，暂存 ' + $stInfo.Files + ' 个文件/' + (Format-Size $stInfo.Bytes))
+        if ($Quiet) {
+            Remove-DirectoryPurge $staging | Out-Null
+            $result.Message = '校验不一致：' + $detail
+            return $result
+        }
+        Write-Alert -message ('校验不一致：' + $detail) -type 'WARNING'
+        $go = Read-Host '  » 是否仍继续（不推荐）？[y/N]'
+        if ($go -notmatch '^[Yy]') {
+            Remove-DirectoryPurge $staging | Out-Null
+            $result.Message = '校验不一致，用户取消；联接与数据盘数据均未改动'
+            return $result
+        }
+    } else {
+        Success ('校验通过（' + $stInfo.Files + ' 个文件，' + (Format-Size $stInfo.Bytes) + '）')
+    }
+
+    # ---- 3. 删除联接（rmdir 只删联接本身），暂存区改名回原路径 ----
+    Write-Step -current 3 -total 4 -message '替换联接为真实目录'
+    if (-not (Remove-Junction $LinkPath)) {
+        Remove-DirectoryPurge $staging | Out-Null
+        $result.Message = '删除联接失败（可能被占用）；联接与数据盘数据均未改动'
+        return $result
+    }
+    try {
+        Rename-Item -LiteralPath $staging -NewName $leaf -ErrorAction Stop
+    } catch {
+        if ($targetPath -ne '') {
+            try { New-Junction -LinkPath $LinkPath -TargetPath $targetPath | Out-Null } catch { }
+        }
+        Remove-DirectoryPurge $staging | Out-Null
+        $result.Message = '原路径改名失败，已回滚联接原状（数据盘数据完好，暂存区已清理）'
+        return $result
+    }
+
+    # ---- 4. 恢复结果自检 ----
+    Write-Step -current 4 -total 4 -message '恢复结果自检'
+    $probe = Join-Path $LinkPath '__TidySys_probe.tmp'
+    $probeOk = $false
+    try {
+        Set-Content -LiteralPath $probe -Value 'tidysys-probe' -ErrorAction Stop
+        $probeOk = ((Get-Content -LiteralPath $probe -ErrorAction Stop) -eq 'tidysys-probe')
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+    } catch { $probeOk = $false }
+    if (-not $probeOk) { Warning '自检写入异常，请手动检查目录内容（数据已就位）' }
+    Success '恢复完成（C 盘原路径已是真实目录）'
+
+    # ---- 5. 数据盘副本处置（默认保留，更安全） ----
+    $deleteTarget = $false
+    if ($AutoDeleteTarget) {
+        $deleteTarget = $true
+    } elseif (-not $Quiet) {
+        if ($targetPath -ne '') {
+            $ans = Read-Host ('  » 是否删除数据盘副本以释放 ' + (Format-Size $info.Bytes) + '？[y/N]（保留更安全）')
+            $deleteTarget = ($ans -match '^[Yy]')
+        }
+    }
+    if ($targetPath -eq '') {
+        Warning '未能解析联接目标路径，请手动检查数据盘是否残留副本'
+    } elseif ($deleteTarget) {
+        if (Remove-DirectoryPurge $targetPath) {
+            $result.FreedBytes = $info.Bytes
+            Success ('已删除数据盘副本，释放 ' + (Format-Size $info.Bytes))
+        } else {
+            Warning ('数据盘副本删除不完整，可稍后手动清理：' + $targetPath)
+        }
+    } else {
+        Warning ('数据盘副本保留在：' + $targetPath + '（确认无误后可手动删除）')
+    }
+
+    $result.Success = $true
+    $result.RestoredBytes = $info.Bytes
+    $result.Message = '完成'
+    return $result
+}
+
 # ==================== 自检模式 ====================
 
 function Invoke-SelfTest {
@@ -1005,6 +1154,41 @@ function Invoke-SelfTest {
     }
     if ($sumOk) { $pass++; Success '迁移摘要渲染正确（含成功/失败项）' } else { $fail++; Error ('迁移摘要渲染异常：' + $sumErr) }
 
+    # 用例 8：恢复功能（迁移 → 恢复 往返：联接移除、数据完好、数据盘副本已清）
+    $rsOk = $true
+    $rsErr = ''
+    $rsSrc = Join-Path $env:TEMP 'TidySys_SelfTest_restore'
+    $rsDst = $script:TargetDrive + ':\__TidySys_SelfTest_restore'
+    try {
+        foreach ($p in @($rsSrc, $rsDst)) {
+            if (Test-Path -LiteralPath $p) {
+                if (Test-ReparsePoint $p) { Remove-Junction $p | Out-Null }
+                else { Remove-DirectoryPurge $p | Out-Null }
+            }
+        }
+        New-Item -ItemType Directory -Force -Path (Join-Path $rsSrc 'sub') | Out-Null
+        Set-Content -LiteralPath (Join-Path $rsSrc 'a.txt') -Value 'hello'
+        Set-Content -LiteralPath (Join-Path $rsSrc 'sub\b.txt') -Value 'world'
+        $m = Invoke-MigrateDirectory -SourcePath $rsSrc -TargetPath $rsDst -AutoDeleteBackup -Quiet
+        if (-not $m.Success) {
+            $rsOk = $false; $rsErr = ('迁移阶段：' + $m.Message)
+        } else {
+            $r = Invoke-RestoreDirectory -LinkPath $rsSrc -AutoDeleteTarget -Quiet
+            if (-not $r.Success) { $rsOk = $false; $rsErr = ('恢复阶段：' + $r.Message) }
+            elseif (Test-ReparsePoint $rsSrc) { $rsOk = $false; $rsErr = '恢复后仍是指向联接' }
+            elseif ((Get-Content -LiteralPath (Join-Path $rsSrc 'a.txt') -ErrorAction SilentlyContinue) -ne 'hello') { $rsOk = $false; $rsErr = '恢复后内容不一致' }
+            elseif (Test-Path -LiteralPath $rsDst) { $rsOk = $false; $rsErr = '数据盘副本未按要求删除' }
+            else {
+                Write-RestoreSummary -Results @($r)   # 顺带覆盖恢复摘要渲染
+            }
+        }
+    } catch { $rsOk = $false; $rsErr = $_.Exception.Message } finally {
+        if (Test-ReparsePoint $rsSrc) { Remove-Junction $rsSrc | Out-Null }
+        elseif (Test-Path -LiteralPath $rsSrc) { Remove-DirectoryPurge $rsSrc | Out-Null }
+        if (Test-Path -LiteralPath $rsDst) { Remove-DirectoryPurge $rsDst | Out-Null }
+    }
+    if ($rsOk) { $pass++; Success '恢复功能正常（迁移→恢复往返，数据完好）' } else { $fail++; Error ('恢复功能异常：' + $rsErr) }
+
     Write-Separator
     if ($fail -eq 0) {
         Write-Alert -message ('自检全部通过（' + $pass + ' 项）') -type 'SUCCESS'
@@ -1035,7 +1219,29 @@ function Write-MigrationSummary {
     Write-KeyValue -key '释放空间' -value (Format-Size $freeTotal)
     Write-Host ''
     Write-Bullet -message '已迁移目录对应用完全透明，无需修改任何软件配置' -icon '√' -iconColor 'Green' -color 'Green'
-    Write-Bullet -message '如需还原：删除 C 盘联接（rmdir 原路径），再把数据盘目录复制/改名回原路径' -iconColor 'Primary' -color 'Primary'
+    Write-Bullet -message '如需还原：菜单按 u 进入恢复模式，自动校验回滚，避免手动误删联接' -iconColor 'Primary' -color 'Primary'
+}
+
+function Write-RestoreSummary {
+    param([Parameter(Mandatory = $true)][object[]]$Results)
+    Write-Separator -label '恢复摘要' -width 48
+    $okCount = 0; $backBytes = 0.0; $freedBytes = 0.0
+    $lines = @()
+    foreach ($r in $Results) {
+        if ($r.Success) {
+            $okCount++; $backBytes += $r.RestoredBytes; $freedBytes += $r.FreedBytes
+            $lines += ('√ ' + (Split-Path $r.Source -Leaf) + '  恢复 ' + (Format-Size $r.RestoredBytes))
+        } else {
+            $lines += ('× ' + (Split-Path $r.Source -Leaf) + '  ' + $r.Message)
+        }
+    }
+    if ($lines.Count -eq 0) { $lines = @('本次没有执行任何恢复') }
+    Write-Box -title '恢复摘要' -lines $lines
+    Write-KeyValue -key '成功' -value ("$okCount 个")
+    Write-KeyValue -key '恢复数据' -value (Format-Size $backBytes)
+    Write-KeyValue -key '释放数据盘' -value (Format-Size $freedBytes)
+    Write-Host ''
+    Write-Bullet -message 'C 盘原路径已是真实目录；数据盘副本如保留，可确认无误后手动删除' -icon '√' -iconColor 'Green' -color 'Green'
 }
 
 # ==================== 迁移轮次 ====================
@@ -1153,17 +1359,63 @@ function Main {
         Write-ColorHost ('  可迁移目录（按占用排序，显示前 ' + $shown.Count + ' 个）：') -fg 'Taupe'
         Write-CandidateTable -Rows $shown
         if ($linkedItems.Count -gt 0) {
-            Write-Bullet -message '已关联目录：' -icon '√' -iconColor 'Green' -color 'Green'
+            Write-Bullet -message '已关联目录（按 u 可恢复）：' -icon '√' -iconColor 'Green' -color 'Green'
             foreach ($l in $linkedItems) {
-                Write-Bullet -message ((Format-FixedWidth $l.Name 24) + $l.Path) -icon '•' -color 'Taupe'
+                $lt = Get-JunctionTarget $l.Path
+                if ($lt -eq '') { $lt = '(目标未知)' }
+                Write-Bullet -message ((Format-FixedWidth $l.Name 24) + $l.Path + '  →  ' + $lt) -icon '•' -color 'Taupe'
             }
         }
         Write-Host ''
 
-        $sel = Read-Host '  » 输入编号迁移（如 1,3,5-8 或 all）；s=换扫描范围  d=数据盘  r=重扫  q=退出'
+        $sel = Read-Host '  » 输入编号迁移（如 1,3,5-8 或 all）；u=恢复  s=换扫描范围  d=数据盘  r=重扫  q=退出'
         $sel = $sel.Trim()
 
         if ($sel -match '^[Qq]') { break }
+        if ($sel -match '^[Uu]$') {
+            if ($linkedItems.Count -eq 0) { Warning '当前扫描范围内没有已关联目录'; continue }
+            Write-Separator -label '恢复已迁移目录' -width 48
+            Write-ColorHost '  恢复 = 数据复制回 C 盘并移除联接，自动校验回滚，杜绝手动误删数据' -fg 'Taupe'
+            Write-Host ''
+            $li = 0
+            foreach ($l in $linkedItems) {
+                $li++
+                $lt = Get-JunctionTarget $l.Path
+                if ($lt -eq '') { $lt = '(目标未知)' }
+                Write-Bullet -message ('[' + $li + '] ' + (Format-FixedWidth $l.Name 22) + $l.Path + '  →  ' + $lt) -iconColor 'Green' -color 'Green'
+            }
+            $pick = Read-Host '  » 输入编号恢复（如 1,3 或 all），回车取消'
+            $pick = $pick.Trim()
+            if ($pick -eq '') { continue }
+            $rIdx = @()
+            if ($pick -match '^(?i)all$') { $rIdx = @(1..$linkedItems.Count) }
+            else { $rIdx = @(ConvertTo-Selection -InputText $pick -MaxIndex $linkedItems.Count) }
+            if ($rIdx.Count -eq 0) { Warning '未识别到有效编号'; continue }
+
+            $restoreList = @()
+            foreach ($k in $rIdx) { $restoreList += $linkedItems[$k - 1] }
+
+            Write-Separator -label '恢复计划' -width 48
+            foreach ($l in $restoreList) {
+                $sz = Get-DirectorySizeInfo $l.Path
+                Write-Bullet -message ((Format-Size $sz.Bytes).PadLeft(10) + '  ' + $l.Path)
+            }
+            Write-Alert -message '恢复过程请勿中断；建议相关应用保持关闭' -type 'WARNING'
+            $go = Read-Host '  » 开始恢复？[Y/n]'
+            if ($go -match '^[Nn]') { Log '已取消'; continue }
+
+            $restoreResults = @()
+            foreach ($l in $restoreList) {
+                Write-Separator -label $l.Name -width 48
+                $r = Invoke-RestoreDirectory -LinkPath $l.Path
+                $restoreResults += $r
+                if ($r.Success) { Success ($l.Path + '  已恢复为真实目录') }
+                else { Error ($l.Path + '  恢复失败：' + $r.Message) }
+            }
+            Write-RestoreSummary -Results $restoreResults
+            $needScan = $true
+            continue
+        }
         if ($sel -match '^[Ss]$') {
             $newScope = Select-ScanScope
             if ($null -ne $newScope) { $scope = $newScope; $needScan = $true }
